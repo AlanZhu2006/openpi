@@ -2,19 +2,33 @@ import dataclasses
 
 import einops
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from openpi import transforms
 from openpi.models import model as _model
 
+# State dimension configuration
+# Base state: [eef_pos(3), eef_axisangle(3), gripper(2)] = 8
+# Camera pose: [pos(3), quat(4)] = 7 per camera
+# Extended state: 8 + 7 + 7 = 22
+BASE_STATE_DIM = 8
+CAMERA_POSE_DIM = 7
+USE_CAMERA_POSE = True
+STATE_DIM = BASE_STATE_DIM + 2 * CAMERA_POSE_DIM if USE_CAMERA_POSE else BASE_STATE_DIM
+
 
 def make_libero_example() -> dict:
     """Creates a random input example for the Libero policy."""
-    return {
-        "observation/state": np.random.rand(8),
+    example = {
+        "observation/state": np.random.rand(BASE_STATE_DIM).astype(np.float32),
         "observation/image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "observation/wrist_image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "prompt": "do something",
     }
+    if USE_CAMERA_POSE:
+        example["observation/agent_cam_pose"] = np.random.rand(CAMERA_POSE_DIM).astype(np.float32)
+        example["observation/wrist_cam_pose"] = np.random.rand(CAMERA_POSE_DIM).astype(np.float32)
+    return example
 
 
 def _parse_image(image) -> np.ndarray:
@@ -26,6 +40,39 @@ def _parse_image(image) -> np.ndarray:
     return image
 
 
+def _extrinsic_to_pose_7d(extrinsic_4x4: np.ndarray) -> np.ndarray:
+    """
+    Extract 7D pose (position + quaternion) from 4x4 extrinsic matrix.
+    
+    Args:
+        extrinsic_4x4: np.ndarray of shape (4, 4) - camera extrinsic matrix
+        
+    Returns:
+        pose_7d: np.ndarray of shape (7,) - [x, y, z, qw, qx, qy, qz]
+    """
+    rot_mat = extrinsic_4x4[:3, :3]
+    pos = -rot_mat.T @ extrinsic_4x4[:3, 3]
+    rot_mat_world = rot_mat.T
+    quat_xyzw = Rotation.from_matrix(rot_mat_world).as_quat()
+    quat_wxyz = np.array([quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]])
+    return np.concatenate([pos, quat_wxyz]).astype(np.float32)
+
+
+def _build_extended_state(base_state: np.ndarray, agent_cam_pose: np.ndarray, wrist_cam_pose: np.ndarray) -> np.ndarray:
+    """
+    Build extended state with camera poses.
+    
+    Args:
+        base_state: np.ndarray of shape (8,) - [eef_pos, eef_axisangle, gripper]
+        agent_cam_pose: np.ndarray of shape (7,) - [pos, quat]
+        wrist_cam_pose: np.ndarray of shape (7,) - [pos, quat]
+        
+    Returns:
+        extended_state: np.ndarray of shape (22,)
+    """
+    return np.concatenate([base_state, agent_cam_pose, wrist_cam_pose]).astype(np.float32)
+
+
 @dataclasses.dataclass(frozen=True)
 class LiberoInputs(transforms.DataTransformFn):
     """
@@ -33,50 +80,49 @@ class LiberoInputs(transforms.DataTransformFn):
 
     For your own dataset, you can copy this class and modify the keys based on the comments below to pipe
     the correct elements of your dataset into the model.
+    
+    Extended to support camera pose in state:
+    - Training: state already includes camera pose (22 dim) from dataset
+    - Inference: state is built from base state (8 dim) + camera poses (7 dim each)
     """
 
-    # Determines which model will be used.
-    # Do not change this for your own dataset.
     model_type: _model.ModelType
+    use_camera_pose: bool = USE_CAMERA_POSE
 
     def __call__(self, data: dict) -> dict:
-        # Possibly need to parse images to uint8 (H,W,C) since LeRobot automatically
-        # stores as float32 (C,H,W), gets skipped for policy inference.
-        # Keep this for your own dataset, but if your dataset stores the images
-        # in a different key than "observation/image" or "observation/wrist_image",
-        # you should change it below.
-        # Pi0 models support three image inputs at the moment: one third-person view,
-        # and two wrist views (left and right). If your dataset does not have a particular type
-        # of image, e.g. wrist images, you can comment it out here and replace it with zeros like we do for the
-        # right wrist image below.
         base_image = _parse_image(data["observation/image"])
         wrist_image = _parse_image(data["observation/wrist_image"])
 
-        # Create inputs dict. Do not change the keys in the dict below.
+        state = data["observation/state"]
+        
+        if self.use_camera_pose:
+            if len(state) == BASE_STATE_DIM:
+                if "observation/agent_cam_pose" in data and "observation/wrist_cam_pose" in data:
+                    agent_cam_pose = np.asarray(data["observation/agent_cam_pose"])
+                    wrist_cam_pose = np.asarray(data["observation/wrist_cam_pose"])
+                    state = _build_extended_state(state, agent_cam_pose, wrist_cam_pose)
+                elif "observation/agent_extrinsic" in data and "observation/wrist_extrinsic" in data:
+                    agent_cam_pose = _extrinsic_to_pose_7d(np.asarray(data["observation/agent_extrinsic"]))
+                    wrist_cam_pose = _extrinsic_to_pose_7d(np.asarray(data["observation/wrist_extrinsic"]))
+                    state = _build_extended_state(state, agent_cam_pose, wrist_cam_pose)
+
         inputs = {
-            "state": data["observation/state"],
+            "state": state,
             "image": {
                 "base_0_rgb": base_image,
                 "left_wrist_0_rgb": wrist_image,
-                # Pad any non-existent images with zero-arrays of the appropriate shape.
                 "right_wrist_0_rgb": np.zeros_like(base_image),
             },
             "image_mask": {
                 "base_0_rgb": np.True_,
                 "left_wrist_0_rgb": np.True_,
-                # We only mask padding images for pi0 model, not pi0-FAST. Do not change this for your own dataset.
                 "right_wrist_0_rgb": np.True_ if self.model_type == _model.ModelType.PI0_FAST else np.False_,
             },
         }
 
-        # Pad actions to the model action dimension. Keep this for your own dataset.
-        # Actions are only available during training.
         if "actions" in data:
             inputs["actions"] = data["actions"]
 
-        # Pass the prompt (aka language instruction) to the model.
-        # Keep this for your own dataset (but modify the key if the instruction is not
-        # stored in "prompt"; the output dict always needs to have the key "prompt").
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
 
@@ -93,8 +139,4 @@ class LiberoOutputs(transforms.DataTransformFn):
     """
 
     def __call__(self, data: dict) -> dict:
-        # Only return the first N actions -- since we padded actions above to fit the model action
-        # dimension, we need to now parse out the correct number of actions in the return dict.
-        # For Libero, we only return the first 7 actions (since the rest is padding).
-        # For your own dataset, replace `7` with the action dimension of your dataset.
         return {"actions": np.asarray(data["actions"][:, :7])}

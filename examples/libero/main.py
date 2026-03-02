@@ -9,6 +9,7 @@ from libero.libero import benchmark
 from libero.libero import get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 import numpy as np
+from scipy.spatial.transform import Rotation
 from openpi_client import image_tools
 from openpi_client import websocket_client_policy as _websocket_client_policy
 import tqdm
@@ -16,6 +17,7 @@ import tyro
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
+USE_CAMERA_POSE = True  # Whether to include camera pose in state
 
 
 @dataclasses.dataclass
@@ -127,18 +129,24 @@ def eval_libero(args: Args) -> None:
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk
                         # Prepare observations dict
+                        base_state = np.concatenate(
+                            (
+                                obs["robot0_eef_pos"],
+                                _quat2axisangle(obs["robot0_eef_quat"]),
+                                obs["robot0_gripper_qpos"],
+                            )
+                        )
+                        
                         element = {
                             "observation/image": img,
                             "observation/wrist_image": wrist_img,
-                            "observation/state": np.concatenate(
-                                (
-                                    obs["robot0_eef_pos"],
-                                    _quat2axisangle(obs["robot0_eef_quat"]),
-                                    obs["robot0_gripper_qpos"],
-                                )
-                            ),
+                            "observation/state": base_state,
                             "prompt": str(task_description),
                         }
+                        
+                        if USE_CAMERA_POSE:
+                            element["observation/agent_cam_pose"] = _get_camera_pose_7d(env, "agentview")
+                            element["observation/wrist_cam_pose"] = _get_camera_pose_7d(env, "robot0_eye_in_hand")
 
                         # Query model to get action
                         action_chunk = client.infer(element)["actions"]
@@ -212,6 +220,25 @@ def _quat2axisangle(quat):
         return np.zeros(3)
 
     return (quat[:3] * 2.0 * math.acos(quat[3])) / den
+
+
+def _get_camera_pose_7d(env, camera_name):
+    """
+    Get camera pose as 7D vector [pos(3), quat(4)] in world frame.
+    
+    Args:
+        env: LIBERO environment
+        camera_name: Name of the camera (e.g., 'agentview', 'robot0_eye_in_hand')
+        
+    Returns:
+        pose_7d: np.ndarray of shape (7,) - [x, y, z, qw, qx, qy, qz]
+    """
+    cam_id = env.env.sim.model.camera_name2id(camera_name)
+    pos = env.env.sim.data.cam_xpos[cam_id].copy()
+    rot_mat = env.env.sim.data.cam_xmat[cam_id].reshape(3, 3)
+    quat_xyzw = Rotation.from_matrix(rot_mat).as_quat()
+    quat_wxyz = np.array([quat_xyzw[3], quat_xyzw[0], quat_xyzw[1], quat_xyzw[2]])
+    return np.concatenate([pos, quat_wxyz]).astype(np.float32)
 
 
 if __name__ == "__main__":

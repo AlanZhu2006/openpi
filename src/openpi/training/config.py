@@ -286,9 +286,15 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
     This config is used to configure transforms that are applied at various parts of the data pipeline.
     For your own dataset, you can copy this class and modify the transforms to match your dataset based on the
     comments below.
+    
+    Extended to support camera pose in state (22 dim total):
+    - Base state: [eef_pos(3), eef_axisangle(3), gripper(2)] = 8
+    - Agent camera pose: [pos(3), quat(4)] = 7
+    - Wrist camera pose: [pos(3), quat(4)] = 7
     """
 
     extra_delta_transform: bool = False
+    use_camera_pose: bool = True
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -300,18 +306,20 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
         # For your own dataset, first figure out what keys your environment passes to the policy server
         # and then modify the mappings below so your dataset's keys get matched to those target keys.
         # The repack transform simply remaps key names here.
+        repack_mapping = {
+            "observation/image": "image",
+            "observation/wrist_image": "wrist_image",
+            "observation/state": "state",
+            "actions": "actions",
+            "prompt": "prompt",
+        }
+        
+        if self.use_camera_pose:
+            repack_mapping["observation/agent_extrinsic"] = "agent_extrinsic"
+            repack_mapping["observation/wrist_extrinsic"] = "wrist_extrinsic"
+        
         repack_transform = _transforms.Group(
-            inputs=[
-                _transforms.RepackTransform(
-                    {
-                        "observation/image": "image",
-                        "observation/wrist_image": "wrist_image",
-                        "observation/state": "state",
-                        "actions": "actions",
-                        "prompt": "prompt",
-                    }
-                )
-            ]
+            inputs=[_transforms.RepackTransform(repack_mapping)]
         )
 
         # The data transforms are applied to the data coming from the dataset *and* during inference.
@@ -321,7 +329,10 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
         # how to modify the transforms to match your dataset. Once you created your own transforms, you can
         # replace the transforms below with your own.
         data_transforms = _transforms.Group(
-            inputs=[libero_policy.LiberoInputs(model_type=model_config.model_type)],
+            inputs=[libero_policy.LiberoInputs(
+                model_type=model_config.model_type,
+                use_camera_pose=self.use_camera_pose,
+            )],
             outputs=[libero_policy.LiberoOutputs()],
         )
 
